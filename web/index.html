@@ -1,0 +1,510 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>全球资产市值看板 · BTC vs 黄金</title>
+<link rel="stylesheet" href="app.css">
+<script src="vendor/echarts.min.js"></script>
+<script src="common.js"></script>
+</head>
+<body class="index">
+<div class="wrap">
+  <header>
+    <h1>资产市值<span class="sub">比特币与黄金</span></h1>
+    <div class="stamp" id="stamp">加载中…</div>
+  </header>
+
+  <div class="cards" id="cards"></div>
+
+  <section class="chart-panel analysis" aria-label="资产走势">
+    <div class="toolbar">
+      <div class="seg" id="assetChips" aria-label="选择资产"></div>
+      <div class="seg" id="periodSeg">
+        <button data-period="day">日</button>
+        <button data-period="week">周</button>
+        <button data-period="month" class="on">月</button>
+        <button data-period="quarter">季</button>
+        <button data-period="year">年</button>
+      </div>
+      <div class="seg" id="valueSeg"></div>
+    </div>
+    <div class="toolbar options">
+      <label class="picker" title="在主图右轴叠加一条宏观曲线，用于对照资产走势">
+        叠加 <select id="overlaySel"><option value="">无</option></select>
+      </label>
+      <label class="toggle" id="normWrap" title="多选时可用：把各资产在共同起点归一到 100，比较相对涨幅">
+        <input type="checkbox" id="normalize"> 归一化
+      </label>
+      <label class="toggle"><input type="checkbox" id="logAxis" checked> 对数坐标</label>
+      <label class="toggle" id="maWrap"><input type="checkbox" id="showMA" checked> 均线</label>
+    </div>
+
+    <div id="chart" class="chart"></div>
+  </section>
+
+  <div class="section-label" id="macroLabel" style="display:none">美国宏观指标</div>
+  <div class="cards" id="macroCards"></div>
+
+  <div class="foot">
+    市值 = 当日价格 × 当日供应量。BTC 供应量按减半规则推算；黄金为地上存量估算值（WGC 口径，2024 年底 216,265 吨）。
+    行情来自 Yahoo Finance，黄金周末休市故日线上无周末数据。
+    <br><b>相对 M2 / 相对联邦债务</b>：把资产市值除以当日货币供应或国债规模，衡量硬资产相对法币体系的估值水位。
+    M2 为月频且发布滞后约两个月，除法用的是不晚于当日的最后一个已知值。
+    <br>宏观数据来自 FRED 与美国财政部 <code>debt_to_penny</code>。想看利率、股指与宏观相关性，见「宏观相关性」页。
+  </div>
+</div>
+
+<script>
+const state = {
+  assets: ['BTC'], period: 'month', value: 'cap',
+  log: true, ma: true, norm: false, overlay: '',
+};
+let META = null, MODES = {};
+
+const chartEl = document.getElementById('chart');
+const chart = echarts.init(chartEl, null, { renderer: 'canvas' });
+// 容器在首帧可能还没拿到宽度，ECharts 会初始化出 0 宽的 canvas
+new ResizeObserver(() => chart.resize()).observe(chartEl);
+
+const colorOf = (a) => META?.assets[a]?.color || ACCENT;
+const nameOf = (a) => META?.assets[a]?.name_cn || a;
+const macroOf = (k) => META?.macro?.[k] || {};
+const modeOf = () => MODES[state.value] || { kind: 'usd', label: '' };
+const isRatioMode = () => modeOf().kind === 'ratio';
+
+// 主图数值格式：市值/价格用美元，比值口径用百分比
+const fmtMain = (v) => isRatioMode() ? fmtRatio(v) : fmtUSD(v);
+const fmtMainAxis = (v) => isRatioMode() ? fmtRatioAxis(v)
+  : (state.value === 'price' ? '$' + fmtAxis(v) : fmtAxis(v));
+
+function ma(bars, n) {
+  return bars.map((_, i) => {
+    if (i < n - 1) return '-';
+    let s = 0;
+    for (let k = 0; k < n; k++) s += bars[i - k].c;
+    return +(s / n).toFixed(8);
+  });
+}
+
+/** 宏观序列按「最近已知值」对齐到图表的时间轴（前向填充）。
+ *  宏观频率低于行情（M2 月频、债务仅工作日），直接按 key 精确匹配会得到一条全是断点的线。 */
+function asofAlign(points, keys) {
+  const out = [];
+  let i = 0, last = null;
+  for (const k of keys) {
+    while (i < points.length && points[i].t <= k) { last = points[i].v; i++; }
+    out.push(last);
+  }
+  return out;
+}
+
+/* ---------------- 顶部卡片 ---------------- */
+
+function sparkSvg(values, color) {
+  if (!values || values.length < 2) return '';
+  const w = 74, h = 26, min = Math.min(...values), max = Math.max(...values);
+  const span = (max - min) || 1;
+  const pts = values.map((v, i) =>
+    `${(i / (values.length - 1) * w).toFixed(1)},${(h - (v - min) / span * h).toFixed(1)}`).join(' ');
+  return `<svg class="spark" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" aria-hidden="true">
+    <polyline points="${pts}" fill="none" stroke="${color}" stroke-width="1.6"
+      stroke-linecap="round" stroke-linejoin="round" opacity="0.9"/></svg>`;
+}
+
+async function renderCards() {
+  const s = await get(dataUrl.summary());
+
+  let html = '';
+  for (const a of Object.keys(META.assets)) {
+    const v = s[a];
+    if (!v) continue;
+    const c30 = v.change_30d ?? 0, c1y = v.change_1y ?? 0;
+    // 该资产相对各宏观分母的占比，直接在卡片上列出
+    const rel = Object.values(MODES)
+      .filter(m => m.kind === 'ratio' && s.macro_ratios?.[`${a}_${m.key}`] != null)
+      .map(m => `<span>占${macroOf(m.denominator).short_cn} <b class="num">${fmtRatio(s.macro_ratios[`${a}_${m.key}`])}</b></span>`)
+      .join('');
+    html += `<div class="card" style="--tone:${colorOf(a)}">
+      <div class="label"><span class="dot"></span>${nameOf(a)}市值</div>
+      <div class="value num">${fmtUSD(v.market_cap)}</div>
+      <div class="meta num">
+        <span>近30日 <b class="chg ${c30 >= 0 ? 'up' : 'down'}">${fmtPct(v.change_30d)}</b></span>
+        <span>近1年 <b class="chg ${c1y >= 0 ? 'up' : 'down'}">${fmtPct(v.change_1y)}</b></span>
+      </div>
+      <div class="meta relative">${rel}
+      </div>
+    </div>`;
+  }
+  if (s.ratio != null && s.BTC && s.GOLD) {
+    html += `<div class="card" style="--tone:var(--accent)">
+      <div class="label"><span class="dot"></span>BTC / 黄金市值比</div>
+      <div class="value num">${(s.ratio * 100).toFixed(2)}%</div>
+      <div class="meta num"><span>相当于黄金的 1/${(1 / s.ratio).toFixed(1)}</span>
+      </div>
+      <div class="meta relative"><span>BTC $${Math.round(s.BTC.price).toLocaleString()}</span>
+      <span>金价 $${Math.round(s.GOLD.price).toLocaleString()}/oz</span></div>
+    </div>`;
+  }
+  document.getElementById('cards').innerHTML = html;
+
+  // 宏观指标卡。只挑「货币 / 债务 / 实际利率」这三张，利率期限结构和股指在宏观页看。
+  const CARD_KEYS = ['M2', 'DEBT', 'REAL10Y'];
+  let mhtml = '';
+  for (const key of CARD_KEYS) {
+    const m = (s.macro || {})[key];
+    if (!m) continue;
+    const yoy = m.change_1y;
+    // 宏观数据有发布滞后，标出观测日期，滞后超过 40 天的额外提示
+    const lagDays = Math.round((Date.now() - Date.parse(m.date + 'T00:00:00Z')) / 86400000);
+    const dateCls = lagDays > 40 ? 'stale' : '';
+    mhtml += `<div class="card macro" style="--tone:${m.color}">
+      <div class="label"><span class="dot"></span>${m.name_cn}</div>
+      <div class="value num">${fmtMacro(m.value, m.unit)}</div>
+      <div class="meta num">
+        ${yoy != null ? `<span>同比 <b class="chg ${yoy >= 0 ? 'up' : 'down'}">${fmtPct(yoy)}</b></span>` : ''}
+        <span class="${dateCls}" title="${m.note}">截至 ${m.date}</span>
+      </div>
+      ${sparkSvg(m.spark, m.color)}
+    </div>`;
+  }
+  document.getElementById('macroCards').innerHTML = mhtml;
+  document.getElementById('macroLabel').style.display = mhtml ? '' : 'none';
+
+  const assetDate = Object.keys(META.assets).map(a => s[a]?.date).filter(Boolean).sort().pop();
+  document.getElementById('stamp').textContent = '行情截至 ' + (assetDate ?? '—');
+}
+
+/* ---------------- 工具栏 ---------------- */
+
+function renderChips() {
+  const box = document.getElementById('assetChips');
+  const assets = Object.keys(META.assets);
+  const choices = assets.map(a => [[a], nameOf(a)]);
+  if (assets.length > 1) choices.push([assets, '对比']);
+  box.replaceChildren(...choices.map(([selection, label]) => {
+    const button = document.createElement('button');
+    button.textContent = label;
+    button.dataset.assets = selection.join(',');
+    return button;
+  }));
+}
+
+function renderValueSeg() {
+  document.getElementById('valueSeg').innerHTML = (META.value_modes || []).map(m =>
+    `<button data-value="${m.key}" class="${m.key === state.value ? 'on' : ''}">${m.label}</button>`
+  ).join('');
+}
+
+function renderOverlaySel() {
+  const sel = document.getElementById('overlaySel');
+  // 只放这三个，利率期限结构那一堆放在宏观页，避免下拉过长
+  const KEYS = ['M2', 'DEBT', 'REAL10Y', 'DGS10', 'IXIC'];
+  sel.innerHTML = '<option value="">无</option>' + KEYS
+    .filter(k => META.macro?.[k])
+    .map(k => `<option value="${k}">${META.macro[k].short_cn}</option>`).join('');
+  sel.value = state.overlay;
+}
+
+document.getElementById('assetChips').addEventListener('click', e => {
+  const button = e.target.closest('button');
+  if (!button) return;
+  state.assets = button.dataset.assets.split(',');
+  syncToggles();
+  render();
+});
+
+function syncToggles() {
+  const multi = state.assets.length > 1;
+  for (const button of document.querySelectorAll('#assetChips button')) {
+    const active = button.dataset.assets === state.assets.join(',');
+    button.classList.toggle('on', active);
+    button.setAttribute('aria-pressed', active);
+  }
+  document.getElementById('normWrap').hidden = !multi;
+  document.getElementById('maWrap').hidden = multi;
+  if (!multi && state.norm) { state.norm = false; document.getElementById('normalize').checked = false; }
+}
+
+/* ---------------- 宏观叠加线 ---------------- */
+
+/** 把宏观叠加线接到已有的 option 上：主图右侧新加一个 Y 轴，不干扰原有轴的索引。 */
+function attachOverlay(option, macroData, keys) {
+  if (!macroData || !macroData.points.length) return;
+  const m = macroOf(macroData.series);
+  const yIdx = option.yAxis.length;
+  option.grid[0].right = 74;
+  if (option.grid[1]) option.grid[1].right = 74;
+  option.yAxis.push({
+    gridIndex: 0, position: 'right', scale: true,
+    name: m.short_cn, nameTextStyle: { color: m.color, fontSize: 11, align: 'right' },
+    axisLabel: { color: m.color, fontSize: 11, formatter: (v) => fmtMacroAxis(v, m.unit) },
+    splitLine: { show: false }, axisLine: { show: false },
+  });
+  option.legend.data?.push(m.name_cn);
+  option.series.push({
+    name: m.name_cn, type: 'line', yAxisIndex: yIdx, xAxisIndex: 0,
+    data: asofAlign(macroData.points, keys),
+    smooth: true, showSymbol: false, connectNulls: true, z: 1,
+    lineStyle: { width: 1.6, color: m.color, type: 'dashed', opacity: .95 },
+  });
+}
+
+/* ---------------- 单资产：K 线 ---------------- */
+
+function optionCandle(data, asset, macroData) {
+  const bars = data.bars;
+  const tone = colorOf(asset);
+  const unit = isRatioMode() ? modeOf().label : (state.value === 'cap' ? '市值' : '价格');
+  const keys = bars.map(b => b.t);
+  const x = bars.map(b => labelOf(b.t, state.period));
+  const ohlc = bars.map(b => [b.o, b.c, b.l, b.h]);
+  const vol = bars.map((b, i) => [i, b.v, b.c >= b.o ? 1 : -1]);
+  const startPct = bars.length > 400 ? 75 : 0;
+
+  const series = [{
+    name: `${nameOf(asset)}${unit}`, type: 'candlestick', data: ohlc,
+    itemStyle: { color: UP, color0: DOWN, borderColor: UP, borderColor0: DOWN, borderWidth: 1 },
+    barMaxWidth: 22,
+  }];
+  if (state.ma) {
+    for (const [n, color] of [[5, '#8b93a7'], [20, tone]]) {
+      series.push({
+        name: `MA${n}`, type: 'line', data: ma(bars, n), smooth: true,
+        showSymbol: false, lineStyle: { width: 1.3, color, opacity: .9 }, z: 3,
+      });
+    }
+  }
+  series.push({
+    name: '成交量', type: 'bar', xAxisIndex: 1, yAxisIndex: 1, data: vol,
+    itemStyle: { color: (p) => p.data[2] > 0 ? 'rgba(38,166,154,.45)' : 'rgba(239,83,80,.45)' },
+  });
+
+  const option = {
+    ...baseOption(),
+    legend: {
+      ...baseOption().legend,
+      data: series.filter(s => s.type !== 'bar').map(s => s.name),
+    },
+    grid: [
+      { left: 64, right: 24, top: 46, bottom: 168 },
+      { left: 64, right: 24, bottom: 62, height: 66 },
+    ],
+    tooltip: {
+      ...tooltipBase,
+      formatter: (ps) => {
+        const b = bars[ps[0].dataIndex];
+        if (!b) return '';
+        const chg = (b.c / b.o - 1);
+        const f = isRatioMode() ? fmtMain
+          : (state.value === 'cap' ? fmtUSD
+            : (v) => '$' + v.toLocaleString(undefined, { maximumFractionDigits: 2 }));
+        let s = `<div style="font-weight:600;margin-bottom:6px">${labelOf(b.t, state.period)}
+          <span style="color:${FAINT};font-weight:400;margin-left:6px">${b.start} → ${b.end}</span></div>
+          <table style="font-variant-numeric:tabular-nums;border-spacing:0">
+          <tr><td style="color:${LABEL};padding-right:14px">开</td><td>${f(b.o)}</td></tr>
+          <tr><td style="color:${LABEL}">高</td><td>${f(b.h)}</td></tr>
+          <tr><td style="color:${LABEL}">低</td><td>${f(b.l)}</td></tr>
+          <tr><td style="color:${LABEL}">收</td><td>${f(b.c)}</td></tr>
+          <tr><td style="color:${LABEL}">涨跌</td><td style="color:${chg >= 0 ? UP : DOWN};font-weight:600">${fmtPct(chg)}</td></tr>
+          <tr><td style="color:${LABEL}">供应量</td><td>${b.supply.toLocaleString(undefined, { maximumFractionDigits: 0 })}</td></tr>`;
+        const ov = ps.find(p => p.seriesName === macroOf(state.overlay).name_cn);
+        if (ov && ov.value != null) {
+          const m = macroOf(state.overlay);
+          s += `<tr><td style="color:${m.color}">${m.short_cn}</td><td>${fmtMacro(ov.value, m.unit)}</td></tr>`;
+        }
+        return s + '</table>';
+      },
+    },
+    xAxis: [
+      { type: 'category', data: x, boundaryGap: true, axisLine: { lineStyle: { color: AXIS } },
+        axisLabel: { color: LABEL, fontSize: 11, hideOverlap: true }, splitLine: { show: false },
+        min: 'dataMin', max: 'dataMax' },
+      { type: 'category', gridIndex: 1, data: x, boundaryGap: true, axisLine: { lineStyle: { color: AXIS } },
+        axisLabel: { show: false }, splitLine: { show: false }, min: 'dataMin', max: 'dataMax' },
+    ],
+    yAxis: [
+      { scale: true, type: state.log ? 'log' : 'value', position: 'left',
+        axisLabel: { color: LABEL, fontSize: 11, formatter: fmtMainAxis },
+        splitLine: { lineStyle: { color: GRID_LINE } }, axisLine: { show: false } },
+      { gridIndex: 1, scale: true, axisLabel: { show: false }, splitLine: { show: false },
+        axisLine: { show: false }, splitNumber: 2 },
+    ],
+    dataZoom: zoomCfg(startPct, [0, 1]),
+    series,
+  };
+  attachOverlay(option, macroData, keys);
+  return option;
+}
+
+/* ---------------- 多资产：叠加对比 ---------------- */
+
+function optionMulti(series_data, ratio, macroData) {
+  const assets = state.assets;
+  const modeLabel = isRatioMode() ? modeOf().label : (state.value === 'cap' ? '市值' : '价格');
+  // 各资产上市时间不同，取时间轴并集，缺失点留 null
+  const keys = [...new Set(assets.flatMap(a => series_data[a].bars.map(b => b.t)))].sort();
+  const maps = {};
+  assets.forEach(a => { maps[a] = Object.fromEntries(series_data[a].bars.map(b => [b.t, b.c])); });
+
+  // 归一化：以「所有选中资产都有数据」的第一个时间点为基准，各自 = 100
+  let base = null;
+  if (state.norm) {
+    const idx = keys.findIndex(t => assets.every(a => maps[a][t] != null));
+    if (idx >= 0) {
+      base = { key: keys[idx], vals: Object.fromEntries(assets.map(a => [a, maps[a][keys[idx]]])) };
+    }
+  }
+  const valAt = (a, t) => {
+    const v = maps[a][t];
+    if (v == null) return null;
+    return base ? v / base.vals[a] * 100 : v;
+  };
+
+  const hasRatio = assets.length === 2 && ratio && ratio.points.length > 0;
+  const rm = hasRatio ? Object.fromEntries(ratio.points.map(p => [p.t, p.ratio * 100])) : {};
+  const mainBottom = hasRatio ? 174 : 72;
+
+  const grid = [{ left: 64, right: 24, top: 46, bottom: mainBottom }];
+  const xAxis = [{ type: 'category', data: keys.map(t => labelOf(t, state.period)),
+    axisLine: { lineStyle: { color: AXIS } },
+    axisLabel: { color: LABEL, fontSize: 11, hideOverlap: true }, splitLine: { show: false } }];
+  const yAxis = [{
+    scale: true, type: state.log ? 'log' : 'value',
+    name: base ? `相对 ${labelOf(base.key, state.period)} = 100`
+      : (isRatioMode() ? modeOf().label : (state.value === 'cap' ? '市值 (USD)' : '价格 (USD)')),
+    nameTextStyle: { color: FAINT, fontSize: 11, align: 'left' },
+    axisLabel: { color: LABEL, fontSize: 11, formatter: base ? fmtAxis : fmtMainAxis },
+    splitLine: { lineStyle: { color: GRID_LINE } }, axisLine: { show: false },
+  }];
+
+  if (hasRatio) {
+    grid.push({ left: 64, right: 24, bottom: 62, height: 62 });
+    xAxis.push({ type: 'category', gridIndex: 1, data: keys.map(t => labelOf(t, state.period)),
+      axisLine: { lineStyle: { color: AXIS } },
+      axisLabel: { show: false }, splitLine: { show: false } });
+    yAxis.push({ gridIndex: 1, scale: true, name: `${assets[0]}/${assets[1]} %`,
+      nameTextStyle: { color: FAINT, fontSize: 11, align: 'left' },
+      axisLabel: { color: LABEL, fontSize: 11, formatter: (v) => v.toFixed(1) + '%' },
+      splitLine: { lineStyle: { color: GRID_LINE } }, axisLine: { show: false }, splitNumber: 3 });
+  }
+
+  // 对数轴下面积会一路填到轴底，视觉上没有含义，只在线性轴保留
+  const series = assets.map(a => ({
+    name: nameOf(a) + modeLabel,
+    type: 'line', data: keys.map(t => valAt(a, t)),
+    smooth: true, showSymbol: false, connectNulls: true,
+    lineStyle: { width: 2.2, color: colorOf(a) },
+    areaStyle: state.log ? null : { color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+      { offset: 0, color: colorOf(a) + '33' }, { offset: 1, color: colorOf(a) + '00' }]) },
+  }));
+  if (hasRatio) {
+    series.push({
+      name: `${nameOf(assets[0])}/${nameOf(assets[1])} 占比`, type: 'line',
+      xAxisIndex: 1, yAxisIndex: 1, data: keys.map(t => rm[t] ?? null),
+      smooth: true, showSymbol: false, connectNulls: true,
+      lineStyle: { width: 1.6, color: ACCENT },
+      areaStyle: { color: 'rgba(76,141,255,.16)' },
+    });
+  }
+
+  const option = {
+    ...baseOption(),
+    grid,
+    tooltip: {
+      ...tooltipBase,
+      formatter: (ps) => {
+        const t = keys[ps[0].dataIndex];
+        let s = `<div style="font-weight:600;margin-bottom:6px">${labelOf(t, state.period)}</div>
+          <table style="font-variant-numeric:tabular-nums;border-spacing:0">`;
+        for (const a of assets) {
+          const raw = maps[a][t];
+          if (raw == null) continue;
+          const shown = base ? (raw / base.vals[a] * 100).toFixed(1) : fmtMain(raw);
+          const extra = base ? `<span style="color:${FAINT}"> (${fmtMain(raw)})</span>` : '';
+          s += `<tr><td style="color:${colorOf(a)};padding-right:14px">${nameOf(a)}</td>
+                <td>${shown}${extra}</td></tr>`;
+        }
+        if (rm[t] != null) {
+          s += `<tr><td style="color:${ACCENT}">${assets[0]}/${assets[1]}</td><td>${rm[t].toFixed(2)}%</td></tr>`;
+        }
+        const ov = ps.find(p => p.seriesName === macroOf(state.overlay).name_cn);
+        if (ov && ov.value != null) {
+          const m = macroOf(state.overlay);
+          s += `<tr><td style="color:${m.color}">${m.short_cn}</td><td>${fmtMacro(ov.value, m.unit)}</td></tr>`;
+        }
+        return s + '</table>';
+      },
+    },
+    xAxis, yAxis,
+    dataZoom: zoomCfg(keys.length > 400 ? 75 : 0, hasRatio ? [0, 1] : [0]),
+    series,
+  };
+  attachOverlay(option, macroData, keys);
+  return option;
+}
+
+/* ---------------- 渲染调度 ---------------- */
+
+let renderSeq = 0;
+
+async function render() {
+  const seq = ++renderSeq;
+  showLoading(chart);
+  try {
+    const p = state.period, v = state.value, assets = [...state.assets];
+    const macroReq = state.overlay ? get(dataUrl.macro(state.overlay, p)) : Promise.resolve(null);
+    if (assets.length === 1) {
+      const [data, macroData] = await Promise.all([get(dataUrl.klines(assets[0], p, v)), macroReq]);
+      if (seq !== renderSeq) return;  // 已被更晚的切换取代
+      chart.setOption(optionCandle(data, assets[0], macroData), true);
+    } else {
+      const [bars, ratio, macroData] = await Promise.all([
+        Promise.all(assets.map(a => get(dataUrl.klines(a, p, v)))),
+        assets.length === 2
+          ? get(dataUrl.ratio(assets[0], assets[1], p))
+          : Promise.resolve(null),
+        macroReq,
+      ]);
+      if (seq !== renderSeq) return;
+      chart.setOption(
+        optionMulti(Object.fromEntries(assets.map((a, i) => [a, bars[i]])), ratio, macroData), true);
+    }
+  } catch (e) {
+    console.error(e);
+  } finally {
+    if (seq === renderSeq) chart.hideLoading();
+  }
+}
+
+function bindSeg(id, key) {
+  document.getElementById(id).addEventListener('click', (e) => {
+    const btn = e.target.closest('button');
+    if (!btn) return;
+    [...btn.parentElement.children].forEach(b => b.classList.toggle('on', b === btn));
+    state[key] = btn.dataset[key];
+    render();
+  });
+}
+bindSeg('periodSeg', 'period');
+bindSeg('valueSeg', 'value');
+document.getElementById('logAxis').addEventListener('change', (e) => { state.log = e.target.checked; render(); });
+document.getElementById('showMA').addEventListener('change', (e) => { state.ma = e.target.checked; render(); });
+document.getElementById('normalize').addEventListener('change', (e) => { state.norm = e.target.checked; render(); });
+document.getElementById('overlaySel').addEventListener('change', (e) => { state.overlay = e.target.value; render(); });
+
+(async function boot() {
+  mountNavigation();
+  META = await get(dataUrl.meta());
+  MODES = Object.fromEntries((META.value_modes || []).map(m => [m.key, m]));
+  state.assets = Object.keys(META.assets).slice(0, 1);
+  renderChips();
+  renderValueSeg();
+  renderOverlaySel();
+  syncToggles();
+  await renderCards();
+  render();
+})();
+</script>
+</body>
+</html>
